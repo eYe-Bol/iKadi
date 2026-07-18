@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { createClient } from "@supabase/supabase-js";
 import {
   Stamp,
@@ -12,6 +12,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   Loader2,
+  Banknote,
+  BellOff,
 } from "lucide-react";
 
 // ============================================================
@@ -238,125 +240,112 @@ function ClerkView() {
 }
 
 // ============================================================
-// Citizen Collection View
+// Ops Dashboard View
+// WhatsApp now owns the entire citizen experience (status,
+// reroute, OTP handshake). This view is for staff/admin
+// visibility into what the bot is doing: pending reroute
+// payments, notification delivery failures, and applications
+// that have gone quiet past their expected ready date.
 // ============================================================
-function CitizenView() {
-  const [appId, setAppId] = useState("");
-  const [otp, setOtp] = useState(["", "", "", "", "", ""]);
-  const [record, setRecord] = useState(null);
-  const [verifying, setVerifying] = useState(false);
-  const [verified, setVerified] = useState(false);
-  const [error, setError] = useState("");
-  const inputsRef = useRef([]);
-  const channelRef = useRef(null);
 
-  const loadRecord = useCallback(async (id) => {
+const REROUTE_STATUS_COLOR = {
+  pending: "text-amber-300 border-amber-500",
+  paid: "text-emerald-300 border-emerald-500",
+  failed: "text-red-300 border-red-500",
+  cancelled: "text-stone-400 border-stone-600",
+};
+
+const NOTIF_STATUS_COLOR = {
+  sent: "text-sky-300 border-sky-500",
+  delivered: "text-emerald-300 border-emerald-500",
+  read: "text-[#C9A24B] border-[#C9A24B]",
+  failed: "text-red-300 border-red-500",
+  undelivered: "text-red-300 border-red-500",
+};
+
+function SectionCard({ icon: Icon, title, count, children }) {
+  return (
+    <div className="border border-stone-800 rounded-lg bg-stone-900/60">
+      <div className="flex items-center gap-2 px-4 py-3 border-b border-stone-800">
+        <Icon size={16} className="text-[#C9A24B]" />
+        <h2 className="text-sm font-medium text-stone-200">{title}</h2>
+        {typeof count === "number" && (
+          <span className="ml-auto text-xs text-stone-500 font-mono">{count}</span>
+        )}
+      </div>
+      <div className="divide-y divide-stone-800">{children}</div>
+    </div>
+  );
+}
+
+function EmptyRow({ children }) {
+  return <p className="px-4 py-4 text-sm text-stone-500">{children}</p>;
+}
+
+function OpsView() {
+  const [reroutes, setReroutes] = useState(null);
+  const [notifications, setNotifications] = useState(null);
+  const [overdue, setOverdue] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
     setError("");
-    const { data, error: qErr } = await supabase
-      .from("ikadi_logistics_registry")
-      .select("application_id, status, branch, updated_at")
-      .eq("application_id", id)
-      .maybeSingle();
-    if (qErr || !data) {
-      setError("No record found for that application ID.");
-      setRecord(null);
-      return;
+
+    const [rerouteRes, notifRes, overdueRes] = await Promise.all([
+      supabase
+        .from("ikadi_reroute_requests")
+        .select("id, application_id, destination_branch, fee_amount, payment_status, payer_phone, created_at")
+        .order("created_at", { ascending: false })
+        .limit(25),
+      supabase
+        .from("ikadi_notification_log")
+        .select("id, application_id, channel, status, attempted_at")
+        .in("status", ["failed", "undelivered"])
+        .order("attempted_at", { ascending: false })
+        .limit(25),
+      supabase
+        .from("ikadi_citizen_vault")
+        .select("application_id, citizen_name, expected_ready_date, self_reported_ready_at")
+        .lt("expected_ready_date", new Date().toISOString().slice(0, 10))
+        .is("self_reported_ready_at", null)
+        .order("expected_ready_date", { ascending: true })
+        .limit(25),
+    ]);
+
+    if (rerouteRes.error || notifRes.error || overdueRes.error) {
+      setError(rerouteRes.error?.message || notifRes.error?.message || overdueRes.error?.message);
     }
-    setRecord(data);
-    setVerified(data.status === "Collected");
+
+    setReroutes(rerouteRes.data ?? []);
+    setNotifications(notifRes.data ?? []);
+    setOverdue(overdueRes.data ?? []);
+    setLoading(false);
   }, []);
 
-  // Realtime subscription on the located application
   useEffect(() => {
-    if (!record?.application_id) return;
-
-    if (channelRef.current) {
-      supabase.removeChannel(channelRef.current);
-    }
+    loadAll();
 
     const channel = supabase
-      .channel(`ikadi-status-${record.application_id}`)
-      .on(
-        "postgres_changes",
-        {
-          event: "UPDATE",
-          schema: "public",
-          table: "ikadi_logistics_registry",
-          filter: `application_id=eq.${record.application_id}`,
-        },
-        (payload) => {
-          setRecord((prev) => ({ ...prev, status: payload.new.status, updated_at: payload.new.updated_at }));
-          if (payload.new.status === "Collected") setVerified(true);
-        },
-      )
+      .channel("ikadi-ops-realtime")
+      .on("postgres_changes", { event: "*", schema: "public", table: "ikadi_reroute_requests" }, loadAll)
+      .on("postgres_changes", { event: "*", schema: "public", table: "ikadi_notification_log" }, loadAll)
       .subscribe();
 
-    channelRef.current = channel;
     return () => supabase.removeChannel(channel);
-  }, [record?.application_id]);
+  }, [loadAll]);
 
-  const handleFind = async (e) => {
-    e.preventDefault();
-    if (!appId.trim()) return;
-    await loadRecord(appId.trim());
-  };
-
-  const handleOtpChange = (i, val) => {
-    if (!/^\d?$/.test(val)) return;
-    const next = [...otp];
-    next[i] = val;
-    setOtp(next);
-    if (val && i < 5) inputsRef.current[i + 1]?.focus();
-  };
-
-  const handleOtpKeyDown = (i, e) => {
-    if (e.key === "Backspace" && !otp[i] && i > 0) inputsRef.current[i - 1]?.focus();
-  };
-
-  const handleVerify = async () => {
-    const code = otp.join("");
-    if (code.length !== 6) {
-      setError("Enter the full 6-digit code sent on WhatsApp.");
-      return;
-    }
-    setVerifying(true);
-    setError("");
-    const { data, error: rpcErr } = await supabase.rpc("verify_ikadi_handshake", {
-      p_application_id: record.application_id,
-      p_otp: code,
-    });
-    setVerifying(false);
-    if (rpcErr) {
-      setError(rpcErr.message);
-      return;
-    }
-    if (!data) {
-      setError("That code didn't match, or it's expired. Ask the branch to resend.");
-      return;
-    }
-    setVerified(true);
-    setRecord((prev) => ({ ...prev, status: "Collected" }));
-  };
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center py-16 text-stone-500 gap-2 text-sm">
+        <Loader2 size={16} className="animate-spin" /> Loading ops data…
+      </div>
+    );
+  }
 
   return (
-    <div className="space-y-6">
-      {!record && (
-        <form onSubmit={handleFind} className="flex gap-2">
-          <input
-            value={appId}
-            onChange={(e) => setAppId(e.target.value)}
-            placeholder="Your application ID, e.g. IKD-0001"
-            className="flex-1 bg-stone-900 border border-stone-700 rounded-md px-3 py-2.5 text-sm text-stone-100 placeholder-stone-500 focus:outline-none focus:ring-2 focus:ring-[#C9A24B]/50 focus:border-[#C9A24B]"
-          />
-          <button
-            type="submit"
-            className="px-4 py-2.5 rounded-md bg-[#C9A24B] text-stone-950 text-sm font-medium hover:bg-[#d9b563] transition-colors"
-          >
-            Continue
-          </button>
-        </form>
-      )}
-
+    <div className="space-y-5">
       {error && (
         <div className="flex items-start gap-2 text-sm text-red-300 bg-red-950/40 border border-red-900 rounded-md px-3 py-2.5">
           <AlertTriangle size={16} className="mt-0.5 shrink-0" />
@@ -364,66 +353,62 @@ function CitizenView() {
         </div>
       )}
 
-      {record && (
-        <div className="border border-stone-800 rounded-lg p-6 bg-stone-900/60 space-y-6">
-          <div className="flex items-center gap-4">
-            <HandshakeSeal state={verified ? "verified" : "pending"} />
-            <div>
-              <p className="font-mono text-stone-100">{record.application_id}</p>
-              <p className="flex items-center gap-1.5 text-xs text-stone-400 mt-0.5">
-                <MapPin size={12} /> {record.branch}
+      <SectionCard icon={Banknote} title="Reroute requests" count={reroutes?.length}>
+        {reroutes && reroutes.length === 0 && <EmptyRow>No reroute requests yet.</EmptyRow>}
+        {reroutes?.map((r) => (
+          <div key={r.id} className="px-4 py-3 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="font-mono text-sm text-stone-100">{r.application_id}</p>
+              <p className="text-xs text-stone-500 truncate">
+                → {r.destination_branch} · KES {r.fee_amount} · payer {r.payer_phone}
               </p>
             </div>
             <span
-              className={`ml-auto text-xs font-medium px-2.5 py-1 rounded-full border ${STATUS_COLOR[record.status] ?? "text-stone-300 border-stone-600"}`}
+              className={`text-xs font-medium px-2.5 py-1 rounded-full border shrink-0 ${REROUTE_STATUS_COLOR[r.payment_status] ?? "text-stone-300 border-stone-600"}`}
             >
-              {record.status}
+              {r.payment_status}
             </span>
           </div>
+        ))}
+      </SectionCard>
 
-          <StatusRail current={record.status} />
-
-          {verified ? (
-            <div className="flex items-center gap-2 text-emerald-300 bg-emerald-950/40 border border-emerald-900 rounded-md px-4 py-3 text-sm">
-              <ShieldCheck size={18} />
-              Handshake complete — your ID has been marked collected.
-            </div>
-          ) : record.status === "Ready for Collection" ? (
-            <div className="space-y-3">
-              <p className="text-sm text-stone-400">
-                Enter the 6-digit code sent to your WhatsApp to complete the secure handshake.
+      <SectionCard icon={BellOff} title="Notification failures" count={notifications?.length}>
+        {notifications && notifications.length === 0 && <EmptyRow>No delivery failures logged.</EmptyRow>}
+        {notifications?.map((n) => (
+          <div key={n.id} className="px-4 py-3 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="font-mono text-sm text-stone-100">{n.application_id}</p>
+              <p className="text-xs text-stone-500">
+                {n.channel} · {new Date(n.attempted_at).toLocaleString()}
               </p>
-              <div className="flex gap-2 justify-center">
-                {otp.map((d, i) => (
-                  <input
-                    key={i}
-                    ref={(el) => (inputsRef.current[i] = el)}
-                    value={d}
-                    onChange={(e) => handleOtpChange(i, e.target.value)}
-                    onKeyDown={(e) => handleOtpKeyDown(i, e)}
-                    inputMode="numeric"
-                    maxLength={1}
-                    className="w-11 h-13 py-2.5 text-center font-mono text-lg bg-stone-950 border border-stone-700 rounded-md text-stone-100 focus:outline-none focus:ring-2 focus:ring-[#C9A24B]/50 focus:border-[#C9A24B]"
-                  />
-                ))}
-              </div>
-              <button
-                onClick={handleVerify}
-                disabled={verifying}
-                className="w-full flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-md bg-[#C9A24B] text-stone-950 text-sm font-medium hover:bg-[#d9b563] transition-colors disabled:opacity-50"
-              >
-                {verifying ? <Loader2 size={16} className="animate-spin" /> : <ShieldCheck size={16} />}
-                Verify handshake
-              </button>
             </div>
-          ) : (
-            <p className="text-sm text-stone-500">
-              Your ID isn't ready for collection yet. This screen will update automatically once it arrives at the
-              branch.
-            </p>
-          )}
-        </div>
-      )}
+            <span
+              className={`text-xs font-medium px-2.5 py-1 rounded-full border shrink-0 ${NOTIF_STATUS_COLOR[n.status] ?? "text-stone-300 border-stone-600"}`}
+            >
+              {n.status}
+            </span>
+          </div>
+        ))}
+      </SectionCard>
+
+      <SectionCard icon={Clock} title="Overdue, no check-in" count={overdue?.length}>
+        {overdue && overdue.length === 0 && <EmptyRow>Nobody's overdue right now.</EmptyRow>}
+        {overdue?.map((o) => (
+          <div key={o.application_id} className="px-4 py-3 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="font-mono text-sm text-stone-100">{o.application_id}</p>
+              <p className="text-xs text-stone-500 truncate">{o.citizen_name}</p>
+            </div>
+            <span className="text-xs text-amber-300 shrink-0">
+              expected {new Date(o.expected_ready_date).toLocaleDateString()}
+            </span>
+          </div>
+        ))}
+      </SectionCard>
+
+      <p className="text-xs text-stone-600 text-center">
+        Citizens interact entirely through WhatsApp — this view is for staff visibility only.
+      </p>
     </div>
   );
 }
@@ -456,7 +441,7 @@ export default function IKadiDashboard() {
         <div className="flex rounded-lg border border-stone-800 overflow-hidden mb-6">
           {[
             { id: "clerk", label: "Postal clerk" },
-            { id: "citizen", label: "Citizen collection" },
+            { id: "ops", label: "Ops dashboard" },
           ].map((t) => (
             <button
               key={t.id}
@@ -473,7 +458,7 @@ export default function IKadiDashboard() {
           ))}
         </div>
 
-        {tab === "clerk" ? <ClerkView /> : <CitizenView />}
+        {tab === "clerk" ? <ClerkView /> : <OpsView />}
 
         <footer className="mt-10 text-center text-[11px] text-stone-600">
           Private citizen data never leaves the vault until the handshake completes.
